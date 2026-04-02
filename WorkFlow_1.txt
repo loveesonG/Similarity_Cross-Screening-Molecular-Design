@@ -1,0 +1,30 @@
+输入：靶点A先导库(SMILES) + 靶点B先导库(SMILES) + 靶点A UniProt ID + 靶点B UniProt ID
+统一约定：代码参数默认写“相似度阈值”，Butina 内部按“距离阈值 = 1 - 相似度阈值”换算
+         ↓
+[1] 分子标准化 + Tanimoto相似度筛选（阈值 0.4）
+         ↓
+[2] 多靶分子设计（MCS骨架融合 / BRICS碎片链接）
+         ↓
+[3] 硬性红线淘汰（一票否决，顺序执行）
+    ├─ 3D构象生成失败 → 淘汰
+    ├─ PAINS警报 → 淘汰
+    ├─ SA_Score > 4.0 → 淘汰
+    ├─ QED < 0.5 → 淘汰
+    ├─ RotBonds > 10 → 淘汰
+    └─ AMES阳性 或 hERG阳性（调用 admet-ai）→ 淘汰
+    └─ DILI（药物性肝损伤） == True / BBB_Penetration(血脑屏障渗透，反向筛选) == True -> 淘汰
+         ↓
+[4] 亲和力预测（调用 PLAPT）
+    → 计算设计分子 vs 靶点A 的 pKd（score_1）
+    → 计算设计分子 vs 靶点B 的 pKd（score_2）
+         ↓
+[5] 4维帕累托非支配排序
+    ├─ Maximize score_1（靶点A亲和力）
+    ├─ Maximize score_2（靶点B亲和力）
+    ├─ Maximize HIA（肠道吸收率）  # 针对MASH 口服药
+    └─ Minimize SA_Score（合成难度）
+         ↓
+[6] Butina骨架聚类（相似度阈值0.6，对应距离阈值0.4，防止骨架坍塌，保证多样性）
+         ↓
+输出：每簇代表分子，附 score_1/score_2/QED/SA/hERG/AMES/HIA/Fsp3 完整属性表
+     → 交付湿实验下游伙伴
