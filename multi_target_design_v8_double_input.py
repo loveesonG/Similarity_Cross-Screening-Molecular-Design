@@ -17,6 +17,7 @@ Optional runtime dependencies:
 """
 
 import argparse
+import importlib.util
 import io
 import os
 import sys
@@ -37,6 +38,8 @@ import multi_target_design_v7_double_input as core
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SYSTEM_CODE_DIR = SCRIPT_DIR / "System" / "Code"
+SYSTEM_PLAPT_DIR = SYSTEM_CODE_DIR / "plapt"
+SYSTEM_ADMET_DIR = SYSTEM_CODE_DIR / "admet"
 if SYSTEM_CODE_DIR.exists() and str(SYSTEM_CODE_DIR) not in sys.path:
     sys.path.insert(0, str(SYSTEM_CODE_DIR))
 
@@ -65,6 +68,7 @@ PARETO_TOP_N = 500
 CLUSTER_SIMILARITY_THRESHOLD = 0.60
 REPRESENTATIVES_PER_CLUSTER = 2
 HANDOFF_SIZE = 100
+NUMERIC_NA = float("nan")
 
 TARGET_COLUMN_ALIASES = core.TARGET_COLUMN_ALIASES
 SMILES_COLUMN_ALIASES = core.SMILES_COLUMN_ALIASES
@@ -79,6 +83,8 @@ DELIVERY_WIDE_COLUMNS = [
     "Filter_Reason",
     "ADMET_Status",
     "ADMET_Reason",
+    "PLAPT_Status",
+    "PLAPT_Reason",
     "Score_1",
     "Score_2",
     "Affinity_Balance",
@@ -102,11 +108,97 @@ DELIVERY_WIDE_COLUMNS = [
     "Handoff_Pick_Order",
 ]
 
+ADMET_NUMERIC_COLUMNS = [
+    "HIA",
+    "ADMET_QED",
+    "hERG_prob",
+    "AMES_prob",
+    "DILI_prob",
+    "BBB_prob",
+    "Fsp3",
+]
+
+PLAPT_NUMERIC_COLUMNS = [
+    "Score_1",
+    "Score_2",
+    "Affinity_Balance",
+    "Affinity_Diff",
+]
+
+ADMET_STATUS_RANK = {
+    "Pass": 0,
+    "Fail": 1,
+    "NotRun_ModelUnavailable": 2,
+    "NotRun_PredictionError": 3,
+}
+
+PLAPT_STATUS_RANK = {
+    "Pass": 0,
+    "NotRun_TargetSequenceMissing": 1,
+    "NotRun_ModelUnavailable": 2,
+    "NotRun_PredictionError": 3,
+}
+
 
 def _ensure_local_code_path():
     """Make sure vendored System/Code packages can be imported."""
     if SYSTEM_CODE_DIR.exists() and str(SYSTEM_CODE_DIR) not in sys.path:
         sys.path.insert(0, str(SYSTEM_CODE_DIR))
+
+
+def _ensure_admet_import_path():
+    _ensure_local_code_path()
+    if SYSTEM_ADMET_DIR.exists() and str(SYSTEM_ADMET_DIR) not in sys.path:
+        sys.path.insert(0, str(SYSTEM_ADMET_DIR))
+
+
+def _configure_plapt_environment():
+    _ensure_local_code_path()
+    os.environ.setdefault("TRANSFORMERS_IGNORE_TORCH_LOAD_VULNERABILITY", "1")
+    if "HUGGINGFACE_HUB_CACHE" not in os.environ:
+        os.environ["HUGGINGFACE_HUB_CACHE"] = str(SYSTEM_PLAPT_DIR / "hf_cache")
+
+
+def _find_module_origin(module_name):
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except Exception:
+        return None
+    if spec is None:
+        return None
+    return spec.origin or "<namespace>"
+
+
+def get_runtime_precheck():
+    _configure_plapt_environment()
+    _ensure_admet_import_path()
+    return {
+        "plapt_origin": _find_module_origin("plapt.plapt"),
+        "admet_origin": _find_module_origin("admet_ai"),
+    }
+
+
+def _safe_float(value, default=NUMERIC_NA):
+    try:
+        return round(float(value), 4)
+    except Exception:
+        return default
+
+
+def _numeric_nan_list(length):
+    return [NUMERIC_NA] * length
+
+
+def _admet_default_props():
+    return {
+        "HIA": NUMERIC_NA,
+        "QED": NUMERIC_NA,
+        "hERG": NUMERIC_NA,
+        "AMES": NUMERIC_NA,
+        "DILI": NUMERIC_NA,
+        "BBB": NUMERIC_NA,
+        "Fsp3": NUMERIC_NA,
+    }
 
 
 def _load_sa_model():
@@ -125,11 +217,23 @@ def check_pains_or_alerts(mol):
     return core.check_pains_or_alerts(mol)
 
 
+_admet_runtime = {
+    "model": None,
+    "state": "uninitialized",
+    "reason": "",
+}
+_plapt_runtime = {
+    "model": None,
+    "state": "uninitialized",
+    "reason": "",
+}
+
+
 def get_admet_model():
-    global _admet_model
-    if _admet_model is None:
+    global _admet_runtime
+    if _admet_runtime["state"] == "uninitialized":
         try:
-            _ensure_local_code_path()
+            _ensure_admet_import_path()
             import numpy
             import torch
             import argparse as _ap
@@ -146,34 +250,39 @@ def get_admet_model():
 
             from admet_ai import ADMETModel
 
-            _admet_model = ADMETModel()
+            _admet_runtime = {
+                "model": ADMETModel(),
+                "state": "ready",
+                "reason": "",
+            }
             print("[ADMET] model loaded")
-        except ImportError:
-            print("[ADMET] package not available; ADMET red lines will be skipped")
-            _admet_model = False
+        except ImportError as exc:
+            reason = f"ImportError: {exc}"
+            print(f"[ADMET] model unavailable: {reason}")
+            _admet_runtime = {
+                "model": False,
+                "state": "model_unavailable",
+                "reason": reason,
+            }
         except Exception as exc:
-            print(f"[ADMET] model load failed: {exc}")
-            _admet_model = False
-    return _admet_model
+            reason = f"{type(exc).__name__}: {exc}"
+            print(f"[ADMET] model load failed: {reason}")
+            _admet_runtime = {
+                "model": False,
+                "state": "model_unavailable",
+                "reason": reason,
+            }
+    return _admet_runtime
 
 
 def evaluate_admet(smiles):
     """
-    Return (pass_filter, fail_reason, props).
+    Return (status, reason, props).
     Hard red lines:
         AMES / hERG / DILI / BBB_Penetration
     """
-    model = get_admet_model()
-
-    base_props = {
-        "HIA": 0.0,
-        "QED": 0.0,
-        "hERG": 0.0,
-        "AMES": 0.0,
-        "DILI": 0.0,
-        "BBB": 0.0,
-        "Fsp3": 0.0,
-    }
+    runtime = get_admet_model()
+    base_props = _admet_default_props()
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is not None:
@@ -182,20 +291,19 @@ def evaluate_admet(smiles):
         except Exception:
             pass
         try:
-            from rdkit.Chem import rdMolDescriptors
-
             base_props["Fsp3"] = round(float(rdMolDescriptors.CalcFractionCSP3(mol)), 4)
         except Exception:
             pass
 
-    if not model:
-        return True, "Pass", base_props
+    if runtime["state"] != "ready":
+        return "NotRun_ModelUnavailable", runtime["reason"] or "ADMET model unavailable", base_props
 
     try:
-        pred = model.predict(smiles=smiles)
+        pred = runtime["model"].predict(smiles=smiles)
     except Exception as exc:
-        print(f"[ADMET] prediction failed for one molecule: {exc}")
-        return True, "Pass", base_props
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"[ADMET] prediction failed for one molecule: {reason}")
+        return "NotRun_PredictionError", reason, base_props
 
     reasons = []
     if float(pred.get("AMES", 0.0)) > 0.5:
@@ -208,69 +316,86 @@ def evaluate_admet(smiles):
         reasons.append("BBB_Penetration")
 
     props = {
-        "HIA": round(float(pred.get("HIA_Hou", 0.0)), 4),
-        "QED": round(float(pred.get("QED", base_props["QED"])), 4),
-        "hERG": round(float(pred.get("hERG", 0.0)), 4),
-        "AMES": round(float(pred.get("AMES", 0.0)), 4),
-        "DILI": round(float(pred.get("DILI", 0.0)), 4),
-        "BBB": round(float(pred.get("BBB_Martini", pred.get("BBB_Penetration", 0.0))), 4),
-        "Fsp3": round(float(pred.get("Fsp3", base_props["Fsp3"])), 4),
+        "HIA": _safe_float(pred.get("HIA_Hou", NUMERIC_NA)),
+        "QED": _safe_float(pred.get("QED", base_props["QED"]), default=base_props["QED"]),
+        "hERG": _safe_float(pred.get("hERG", NUMERIC_NA)),
+        "AMES": _safe_float(pred.get("AMES", NUMERIC_NA)),
+        "DILI": _safe_float(pred.get("DILI", NUMERIC_NA)),
+        "BBB": _safe_float(pred.get("BBB_Martini", pred.get("BBB_Penetration", NUMERIC_NA))),
+        "Fsp3": _safe_float(pred.get("Fsp3", base_props["Fsp3"]), default=base_props["Fsp3"]),
     }
 
     if reasons:
-        return False, ",".join(reasons), props
-    return True, "Pass", props
-
-
-_admet_model = None
-_plapt_instance = None
+        return "Fail", ",".join(reasons), props
+    return "Pass", "Pass", props
 
 
 def get_plapt():
-    global _plapt_instance
-    if _plapt_instance is None:
+    global _plapt_runtime
+    if _plapt_runtime["state"] == "uninitialized":
         try:
-            _ensure_local_code_path()
+            _configure_plapt_environment()
             from plapt.plapt import Plapt
 
             with redirect_stdout(io.StringIO()):
-                _plapt_instance = Plapt()
+                model = Plapt()
+            _plapt_runtime = {
+                "model": model,
+                "state": "ready",
+                "reason": "",
+            }
             print("[PLAPT] model loaded")
-        except ImportError:
-            print("[PLAPT] package not available; affinity scores will be zero")
-            _plapt_instance = False
+        except ImportError as exc:
+            reason = f"ImportError: {exc}"
+            print(f"[PLAPT] model unavailable: {reason}")
+            _plapt_runtime = {
+                "model": False,
+                "state": "model_unavailable",
+                "reason": reason,
+            }
         except Exception as exc:
-            print(f"[PLAPT] model load failed: {exc}")
-            _plapt_instance = False
-    return _plapt_instance
+            reason = f"{type(exc).__name__}: {exc}"
+            print(f"[PLAPT] model load failed: {reason}")
+            _plapt_runtime = {
+                "model": False,
+                "state": "model_unavailable",
+                "reason": reason,
+            }
+    return _plapt_runtime
 
 
-def predict_affinity_batch(smiles_list, target_seq):
+def predict_affinity_batch(smiles_list, target_seq, target_name):
     if not target_seq:
-        return [0.0] * len(smiles_list)
+        return "NotRun_TargetSequenceMissing", f"{target_name}_SequenceMissing", _numeric_nan_list(len(smiles_list))
 
-    plapt = get_plapt()
-    if not plapt:
-        return [0.0] * len(smiles_list)
+    runtime = get_plapt()
+    if runtime["state"] != "ready":
+        return "NotRun_ModelUnavailable", runtime["reason"] or "PLAPT model unavailable", _numeric_nan_list(len(smiles_list))
 
     try:
         sequences = [target_seq] * len(smiles_list)
-        results = plapt.predict_affinity(sequences, smiles_list)
+        results = runtime["model"].predict_affinity(sequences, smiles_list)
         values = []
         for result in results:
             if isinstance(result, dict):
-                value = result.get("affinity", next(iter(result.values()), 0.0))
+                value = result.get(
+                    "neg_log10_affinity_M",
+                    result.get("affinity", next(iter(result.values()), NUMERIC_NA)),
+                )
             else:
                 value = result
-            values.append(round(float(value), 4))
-        return values
+            values.append(_safe_float(value))
+        return "Pass", "Pass", values
     except Exception as exc:
-        print(f"[PLAPT] batch prediction failed: {exc}")
-        return [0.0] * len(smiles_list)
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"[PLAPT] batch prediction failed for {target_name}: {reason}")
+        return "NotRun_PredictionError", reason, _numeric_nan_list(len(smiles_list))
 
 
 def get_target_sequence(uniprot_id, local_fasta_path=None):
     sequence = ""
+    source = "Missing"
+    reason = "SequenceNotFound"
 
     if local_fasta_path and os.path.exists(local_fasta_path):
         with open(local_fasta_path, "r", encoding="utf-8", errors="ignore") as handle:
@@ -284,6 +409,9 @@ def get_target_sequence(uniprot_id, local_fasta_path=None):
                         break
                 if found:
                     sequence += line.strip()
+        if sequence:
+            source = "LocalFASTA"
+            reason = "Pass"
 
     if not sequence and uniprot_id:
         try:
@@ -291,10 +419,15 @@ def get_target_sequence(uniprot_id, local_fasta_path=None):
             resp = requests.get(url, timeout=15)
             if resp.ok:
                 sequence = "".join(resp.text.splitlines()[1:])
+                source = "UniProt"
+                reason = "Pass"
+            else:
+                reason = f"HTTP_{resp.status_code}"
         except Exception as exc:
-            print(f"[UniProt] fetch failed for {uniprot_id}: {exc}")
+            reason = f"{type(exc).__name__}: {exc}"
+            print(f"[UniProt] fetch failed for {uniprot_id}: {reason}")
 
-    return sequence
+    return sequence, source, reason
 
 
 def build_fp(mol):
@@ -467,16 +600,16 @@ def run_admet_filter(pass_df):
     reasons = []
 
     for smi in tqdm(smiles_list, desc="ADMET"):
-        ok, reason, props = evaluate_admet(smi)
-        statuses.append("Pass" if ok else "Fail")
-        reasons.append("" if ok else reason)
-        hia_vals.append(props.get("HIA", 0.0))
-        qed_vals.append(props.get("QED", 0.0))
-        herg_vals.append(props.get("hERG", 0.0))
-        ames_vals.append(props.get("AMES", 0.0))
-        dili_vals.append(props.get("DILI", 0.0))
-        bbb_vals.append(props.get("BBB", 0.0))
-        fsp3_vals.append(props.get("Fsp3", 0.0))
+        status, reason, props = evaluate_admet(smi)
+        statuses.append(status)
+        reasons.append(reason)
+        hia_vals.append(props.get("HIA", NUMERIC_NA))
+        qed_vals.append(props.get("QED", NUMERIC_NA))
+        herg_vals.append(props.get("hERG", NUMERIC_NA))
+        ames_vals.append(props.get("AMES", NUMERIC_NA))
+        dili_vals.append(props.get("DILI", NUMERIC_NA))
+        bbb_vals.append(props.get("BBB", NUMERIC_NA))
+        fsp3_vals.append(props.get("Fsp3", NUMERIC_NA))
 
     out = pass_df.copy()
     out["ADMET_Status"] = statuses
@@ -491,19 +624,62 @@ def run_admet_filter(pass_df):
     return out
 
 
-def run_affinity_scoring(pass_df, seq_a, seq_b):
+def _combine_plapt_status(status_a, reason_a, status_b, reason_b):
+    if status_a == "Pass" and status_b == "Pass":
+        return "Pass", "Pass"
+
+    reasons = []
+    if status_a != "Pass":
+        reasons.append(f"Target_A:{reason_a}")
+    if status_b != "Pass":
+        reasons.append(f"Target_B:{reason_b}")
+
+    statuses = {status_a, status_b}
+    if "NotRun_TargetSequenceMissing" in statuses:
+        return "NotRun_TargetSequenceMissing", "; ".join(reasons)
+    if "NotRun_ModelUnavailable" in statuses:
+        return "NotRun_ModelUnavailable", "; ".join(reasons)
+    return "NotRun_PredictionError", "; ".join(reasons)
+
+
+def _combine_affinity_metrics(score_1, score_2):
+    balance = []
+    diff = []
+    for a, b in zip(score_1, score_2):
+        if pd.isna(a) or pd.isna(b):
+            balance.append(NUMERIC_NA)
+            diff.append(NUMERIC_NA)
+        else:
+            balance.append(round(min(float(a), float(b)), 4))
+            diff.append(round(abs(float(a) - float(b)), 4))
+    return balance, diff
+
+
+def run_affinity_scoring(pass_df, target_meta_a, target_meta_b):
     if pass_df.empty:
         return pass_df
 
     smiles_list = pass_df["Design_SMILES"].tolist()
-    score_1 = predict_affinity_batch(smiles_list, seq_a)
-    score_2 = predict_affinity_batch(smiles_list, seq_b)
+    status_a, reason_a, score_1 = predict_affinity_batch(
+        smiles_list,
+        target_meta_a["sequence"],
+        target_meta_a["id"],
+    )
+    status_b, reason_b, score_2 = predict_affinity_batch(
+        smiles_list,
+        target_meta_b["sequence"],
+        target_meta_b["id"],
+    )
+    plapt_status, plapt_reason = _combine_plapt_status(status_a, reason_a, status_b, reason_b)
+    affinity_balance, affinity_diff = _combine_affinity_metrics(score_1, score_2)
 
     out = pass_df.copy()
+    out["PLAPT_Status"] = plapt_status
+    out["PLAPT_Reason"] = plapt_reason
     out["Score_1"] = score_1
     out["Score_2"] = score_2
-    out["Affinity_Balance"] = [min(a, b) for a, b in zip(score_1, score_2)]
-    out["Affinity_Diff"] = [abs(a - b) for a, b in zip(score_1, score_2)]
+    out["Affinity_Balance"] = affinity_balance
+    out["Affinity_Diff"] = affinity_diff
     return out
 
 
@@ -592,9 +768,17 @@ def get_args():
 def _annotate_final_status(df):
     out = df.copy()
     chem_pass = out["Filter_Status"].eq("Pass")
-    admet_pass = out["ADMET_Status"].eq("Pass")
+    admet_status = out["ADMET_Status"].fillna("")
+    plapt_status = out["PLAPT_Status"].fillna("")
+    admet_pass = admet_status.eq("Pass")
+    plapt_pass = plapt_status.eq("Pass")
+    admet_fail = admet_status.eq("Fail")
+    admet_not_run = admet_status.eq("") | admet_status.str.startswith("NotRun")
+    plapt_not_run = plapt_status.eq("") | plapt_status.str.startswith("NotRun")
+
     out["Final_Status"] = "Fail"
-    out.loc[chem_pass & admet_pass, "Final_Status"] = "Pass"
+    out.loc[chem_pass & ~admet_fail & (admet_not_run | plapt_not_run), "Final_Status"] = "NotRun"
+    out.loc[chem_pass & admet_pass & plapt_pass, "Final_Status"] = "Pass"
     return out
 
 
@@ -603,13 +787,15 @@ def _sort_all_candidates(df):
         return df
 
     out = df.copy()
-    out["_final_rank"] = out["Final_Status"].map({"Pass": 0, "Fail": 1}).fillna(2)
-    out["_admet_rank"] = out["ADMET_Status"].map({"Pass": 0, "Fail": 1}).fillna(2)
+    out["_final_rank"] = out["Final_Status"].map({"Pass": 0, "NotRun": 1, "Fail": 2}).fillna(3)
+    out["_admet_rank"] = out["ADMET_Status"].map(ADMET_STATUS_RANK).fillna(4)
+    out["_plapt_rank"] = out["PLAPT_Status"].map(PLAPT_STATUS_RANK).fillna(4)
     out = out.sort_values(
         by=[
             "Pair_ID",
             "_final_rank",
             "_admet_rank",
+            "_plapt_rank",
             "Score_1",
             "Score_2",
             "Affinity_Balance",
@@ -617,8 +803,8 @@ def _sort_all_candidates(df):
             "SA_Score",
             "QED",
         ],
-        ascending=[True, True, True, False, False, False, False, True, False],
-    ).drop(columns=["_final_rank", "_admet_rank"])
+        ascending=[True, True, True, True, False, False, False, False, True, False],
+    ).drop(columns=["_final_rank", "_admet_rank", "_plapt_rank"])
     return out
 
 
@@ -630,6 +816,8 @@ def analyze_pair_results(pair_df, args, seq_a, seq_b):
             "Unique_After_Dedup": 0,
             "Chem_Pass": 0,
             "ADMET_Pass": 0,
+            "PLAPT_Pass": 0,
+            "Final_Pass": 0,
             "Pareto_Pool_Size": 0,
             "Clusters": 0,
             "Handoff_Selected": 0,
@@ -648,19 +836,21 @@ def analyze_pair_results(pair_df, args, seq_a, seq_b):
     chem_pass_df = dedup_df[dedup_df["Filter_Status"] == "Pass"].copy()
     if chem_pass_df.empty:
         annotated = dedup_df.copy()
-        annotated["ADMET_Status"] = "NotRun"
-        annotated["ADMET_Reason"] = ""
-        annotated["HIA"] = 0.0
-        annotated["ADMET_QED"] = annotated.get("QED", 0.0)
-        annotated["hERG_prob"] = 0.0
-        annotated["AMES_prob"] = 0.0
-        annotated["DILI_prob"] = 0.0
-        annotated["BBB_prob"] = 0.0
-        annotated["Fsp3"] = 0.0
-        annotated["Score_1"] = 0.0
-        annotated["Score_2"] = 0.0
-        annotated["Affinity_Balance"] = 0.0
-        annotated["Affinity_Diff"] = 0.0
+        annotated["ADMET_Status"] = pd.NA
+        annotated["ADMET_Reason"] = pd.NA
+        annotated["PLAPT_Status"] = pd.NA
+        annotated["PLAPT_Reason"] = pd.NA
+        annotated["HIA"] = NUMERIC_NA
+        annotated["ADMET_QED"] = annotated.get("QED", NUMERIC_NA)
+        annotated["hERG_prob"] = NUMERIC_NA
+        annotated["AMES_prob"] = NUMERIC_NA
+        annotated["DILI_prob"] = NUMERIC_NA
+        annotated["BBB_prob"] = NUMERIC_NA
+        annotated["Fsp3"] = NUMERIC_NA
+        annotated["Score_1"] = NUMERIC_NA
+        annotated["Score_2"] = NUMERIC_NA
+        annotated["Affinity_Balance"] = NUMERIC_NA
+        annotated["Affinity_Diff"] = NUMERIC_NA
         annotated = _annotate_final_status(annotated)
         summary = {
             "Pair_ID": pair_id,
@@ -668,6 +858,8 @@ def analyze_pair_results(pair_df, args, seq_a, seq_b):
             "Unique_After_Dedup": len(dedup_df),
             "Chem_Pass": 0,
             "ADMET_Pass": 0,
+            "PLAPT_Pass": 0,
+            "Final_Pass": 0,
             "Pareto_Pool_Size": 0,
             "Clusters": 0,
             "Handoff_Selected": 0,
@@ -682,6 +874,8 @@ def analyze_pair_results(pair_df, args, seq_a, seq_b):
     for col in [
         "ADMET_Status",
         "ADMET_Reason",
+        "PLAPT_Status",
+        "PLAPT_Reason",
         "HIA",
         "ADMET_QED",
         "hERG_prob",
@@ -704,13 +898,18 @@ def analyze_pair_results(pair_df, args, seq_a, seq_b):
     annotated = _sort_all_candidates(annotated)
 
     final_pass_df = annotated[annotated["Final_Status"] == "Pass"].copy().reset_index(drop=True)
+    admet_pass_count = int((annotated["ADMET_Status"] == "Pass").sum())
+    plapt_pass_count = int((annotated["PLAPT_Status"] == "Pass").sum())
+    final_pass_count = int((annotated["Final_Status"] == "Pass").sum())
     if final_pass_df.empty:
         summary = {
             "Pair_ID": pair_id,
             "Generated_Total": len(pair_df),
             "Unique_After_Dedup": len(dedup_df),
             "Chem_Pass": len(chem_pass_df),
-            "ADMET_Pass": 0,
+            "ADMET_Pass": admet_pass_count,
+            "PLAPT_Pass": plapt_pass_count,
+            "Final_Pass": final_pass_count,
             "Pareto_Pool_Size": 0,
             "Clusters": 0,
             "Handoff_Selected": 0,
@@ -738,7 +937,9 @@ def analyze_pair_results(pair_df, args, seq_a, seq_b):
         "Generated_Total": len(pair_df),
         "Unique_After_Dedup": len(dedup_df),
         "Chem_Pass": len(chem_pass_df),
-        "ADMET_Pass": len(final_pass_df),
+        "ADMET_Pass": admet_pass_count,
+        "PLAPT_Pass": plapt_pass_count,
+        "Final_Pass": final_pass_count,
         "Pareto_Pool_Size": len(pareto_pool_df),
         "Clusters": pareto_pool_df["Cluster_ID"].nunique(),
         "Handoff_Selected": len(handoff_df),
@@ -750,15 +951,25 @@ def prepare_pair_sequences(args, target_a, target_b):
     uniprot_a = args.uniprot_a or target_a
     uniprot_b = args.uniprot_b or target_b
 
-    seq_a = get_target_sequence(uniprot_a, args.fasta_a or None)
-    seq_b = get_target_sequence(uniprot_b, args.fasta_b or None)
+    seq_a, src_a, reason_a = get_target_sequence(uniprot_a, args.fasta_a or None)
+    seq_b, src_b, reason_b = get_target_sequence(uniprot_b, args.fasta_b or None)
 
-    if not seq_a:
-        print(f"[WARN] Target A sequence not found for: {uniprot_a}")
-    if not seq_b:
-        print(f"[WARN] Target B sequence not found for: {uniprot_b}")
-
-    return seq_a, seq_b
+    return (
+        {
+            "label": "Target_A",
+            "id": uniprot_a,
+            "sequence": seq_a,
+            "source": src_a,
+            "reason": reason_a,
+        },
+        {
+            "label": "Target_B",
+            "id": uniprot_b,
+            "sequence": seq_b,
+            "source": src_b,
+            "reason": reason_b,
+        },
+    )
 
 
 def main():
@@ -787,7 +998,8 @@ def main():
     data_pool, input_stats = core.prepare_dual_input_pool(args.input_files)
     target_a = input_stats["target_a"]
     target_b = input_stats["target_b"]
-    seq_a, seq_b = prepare_pair_sequences(args, target_a, target_b)
+    target_meta_a, target_meta_b = prepare_pair_sequences(args, target_a, target_b)
+    runtime_precheck = get_runtime_precheck()
 
     if input_stats["valid_a"] == 0 or input_stats["valid_b"] == 0:
         raise ValueError(
@@ -802,6 +1014,21 @@ def main():
     print(
         f"[*] Target B={target_b} | valid={input_stats['valid_b']} | "
         f"dropped={input_stats['drop_b']} | smiles_col={input_stats['smiles_col_b']}"
+    )
+    print(
+        "[*] Runtime precheck: "
+        f"PLAPT_import={'OK' if runtime_precheck['plapt_origin'] else 'Missing'} "
+        f"({runtime_precheck['plapt_origin'] or 'unresolved'}) | "
+        f"ADMET_import={'OK' if runtime_precheck['admet_origin'] else 'Missing'} "
+        f"({runtime_precheck['admet_origin'] or 'unresolved'})"
+    )
+    print(
+        f"[*] Sequence A: id={target_meta_a['id']} | source={target_meta_a['source']} | "
+        f"reason={target_meta_a['reason']}"
+    )
+    print(
+        f"[*] Sequence B: id={target_meta_b['id']} | source={target_meta_b['source']} | "
+        f"reason={target_meta_b['reason']}"
     )
     print("[*] Target count: 2 | Pair count: 1")
 
@@ -835,7 +1062,7 @@ def main():
         return
 
     all_candidates_df, pareto_pool_df, handoff_df, summary = analyze_pair_results(
-        pair_df, args, seq_a, seq_b
+        pair_df, args, target_meta_a, target_meta_b
     )
 
     print(
@@ -843,6 +1070,8 @@ def main():
         f"Unique={summary['Unique_After_Dedup']} | "
         f"ChemPass={summary['Chem_Pass']} | "
         f"ADMETPass={summary['ADMET_Pass']} | "
+        f"PLAPTPass={summary['PLAPT_Pass']} | "
+        f"FinalPass={summary['Final_Pass']} | "
         f"ParetoPool={summary['Pareto_Pool_Size']} | "
         f"Clusters={summary['Clusters']} | "
         f"Handoff={summary['Handoff_Selected']}"
@@ -864,7 +1093,7 @@ def main():
     print(f"[*] Pair summary saved to: {output_paths['pair_summary']}")
     print(
         f"[*] Final stats | Unique candidates: {len(all_candidates_df)} | "
-        f"Final pass: {summary['ADMET_Pass']} | Handoff delivered: {len(handoff_df)}"
+        f"Final pass: {summary['Final_Pass']} | Handoff delivered: {len(handoff_df)}"
     )
 
 

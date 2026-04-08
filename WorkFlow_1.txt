@@ -1,5 +1,4 @@
 输入：靶点A先导库(SMILES) + 靶点B先导库(SMILES) + 靶点A UniProt ID + 靶点B UniProt ID
-统一约定：代码参数默认写“相似度阈值”，Butina 内部按“距离阈值 = 1 - 相似度阈值”换算
          ↓
 [1] 分子标准化 + Tanimoto相似度筛选（阈值 0.4）
          ↓
