@@ -1,0 +1,62 @@
+name: mol-desg
+channels:
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/pytorch/
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge/
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/
+  - https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/free/
+dependencies:
+  - python=3.11
+  - pip
+  - transformers=4.46.3  # 绕过安全锁
+  - pandas
+  - scipy
+  - numpy
+  - biopython
+  - rdkit
+  - scikit-learn
+  - requests
+  - tqdm
+  - pillow
+  - libsqlite
+  - pip:
+      - setuptools<81
+      - --extra-index-url https://download.pytorch.org/whl/cu121
+      - torch==2.5.0+cu121
+      - torchvision==0.20.0+cu121
+      - onnxruntime-gpu
+      - diskcache
+      - datasets
+      - evaluate
+      - huggingface-hub==0.28.1
+      - accelerate
+      - admet-ai
+
+# name: test
+# channels:
+#   - conda-forge
+#   - pytorch
+#   - huggingface
+#   - defaults
+# dependencies:
+#   - python=3.11
+#   - pip
+#   - pytorch>=1.13.1
+#   - transformers==4.46.3
+#   - pandas
+#   - scipy
+#   - numpy
+#   - biopython
+#   - rdkit
+#   - scikit-learn
+#   - requests
+#   - tqdm
+#   - pillow
+#   - libsqlite
+#   - pip:
+#     - onnxruntime
+#     - diskcache
+#     - datasets
+#     - evaluate
+#     - huggingface-hub
+#     - accelerate
+#     - admet-ai

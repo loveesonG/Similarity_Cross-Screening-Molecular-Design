@@ -1,31 +1,25 @@
-# ========================
-# 1. Python 运行缓存与环境
-# ========================
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.egg-info/
+.venv/
 venv/
 .env
 
-# ========================
-# 2. 编辑器与系统隐藏文件
-# ========================
+# IDE, AI & OS
 .vscode/
+.claude/
+.idea/
 .DS_Store
 
-# ========================
-# 3. 生物计算项目专属目录
-# ========================
-# 忽略程序运行产生的日志记录
-Log/
+# Logs
+log/
+*.log
 
-# 忽略输出结果（生物计算的 Output 通常包含大量的模型预测结果、图表或巨型文本，不应塞进 Git）
-Output/
-
-# 注意：如果你的 Input 文件夹里存放的是几百MB甚至更大的原始数据集（如 PDB文件、大型 FASTA/CSV等），请取消下一行的注释。如果只是几KB的小测试数据，则保留原样让 Git 记录它。
-Input/
-
-Skills/
-System/
-Doc/
+# Large datasets & model caches (>100MB / auto-downloaded weights)
+data/raw/
+src/custom/uniprot_sprot.fasta
+src/custom/plapt_vendor/hf_cache/
+src/custom/plapt_vendor/embedding_cache/
